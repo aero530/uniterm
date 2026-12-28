@@ -242,10 +242,7 @@ fn handle_scroll(ui: &Ui, emu: &mut Emulator, response: &egui::Response, row_hei
     if response.hovered() && row_height > 0.0 {
         let delta = ui.input(|i| i.smooth_scroll_delta.y);
         if delta != 0.0 {
-            let lines = (delta / row_height).round() as i32;
-            if lines != 0 {
-                emu.scroll_lines(lines);
-            }
+            emu.scroll_rows(delta / row_height);
         }
     }
     if response.has_focus() {
@@ -309,6 +306,10 @@ fn paint_grid(
     let cursor_point = content.cursor.point;
     let cursor_shape = content.cursor.shape;
     let show_cursor = content.mode.contains(TermMode::SHOW_CURSOR);
+    // A solid block is drawn as part of its cell, in swapped colours, so the character under it
+    // stays legible. The other shapes leave the glyph visible and are painted on top.
+    let block_cursor = focused && show_cursor && cursor_shape == CursorShape::Block;
+    let mut cursor_drawn = false;
 
     let mut run = Run {
         line: i32::MIN,
@@ -354,6 +355,15 @@ fn paint_grid(
             // the background it actually landed on.
             fg = palette.readable(fg, bg);
         }
+        if block_cursor && indexed.point == cursor_point {
+            bg = palette.cursor;
+            fg = if flags.contains(Flags::HIDDEN) {
+                bg
+            } else {
+                palette.readable(palette.background, bg)
+            };
+            cursor_drawn = true;
+        }
 
         // A run holds cells that share style, sit on one line and are all single width.
         let continues = run.line == line
@@ -382,7 +392,7 @@ fn paint_grid(
     flush_run(&painter, &run, geometry, font, palette);
 
     // Cursor last, so it sits above the cell it occupies.
-    if show_cursor && cursor_shape != CursorShape::Hidden {
+    if show_cursor && !cursor_drawn && cursor_shape != CursorShape::Hidden {
         let line = cursor_point.line.0 + offset;
         if line >= 0 && (line as usize) < geometry.rows {
             paint_cursor(
@@ -804,6 +814,40 @@ mod tests {
         let focused = grid_frame(&ctx, &mut emu, id, vec![press(inside, false)]);
 
         assert!(focused, "clicking the grid must focus it so typing is sent");
+    }
+
+    /// The character under a focused block cursor has to stay visible: it is drawn after the
+    /// cursor's fill, in a colour that contrasts with it.
+    #[test]
+    fn the_character_under_the_block_cursor_is_drawn() {
+        let ctx = egui::Context::default();
+        let mut emu = Emulator::new(TermSize::new(80, 24, 1000));
+        emu.feed(b"abc\x1b[1;2H");
+        let id = Id::new("grid-cursor-test");
+        ctx.memory_mut(|m| m.request_focus(id));
+
+        let mut output = None;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                ..Default::default()
+            };
+            output = Some(ctx.run_ui(input, |ui| {
+                assert!(grid_view(ui, id, &mut emu, 12.0, 400.0).focused);
+            }));
+        }
+
+        let palette = Palette::for_theme(ctx.global_style().visuals.dark_mode);
+        let shapes = output.unwrap().shapes;
+        let fill = shapes
+            .iter()
+            .position(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == palette.cursor))
+            .expect("the cursor is filled");
+        let glyph = shapes
+            .iter()
+            .position(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "b"))
+            .expect("the covered character is its own run");
+        assert!(glyph > fill, "the glyph must be painted over the cursor");
     }
 
     /// Focus has to persist across frames, not just the frame the click landed in —

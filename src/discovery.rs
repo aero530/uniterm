@@ -33,6 +33,11 @@ pub struct PortInfo {
 }
 
 impl PortInfo {
+    /// The USB serial number to remember for this port, when the device reports one.
+    pub fn usb_serial(&self) -> Option<String> {
+        Some(self.serial_number.clone()).filter(|s| !s.is_empty())
+    }
+
     /// Human-readable label. Ported from `formatPortName` in `PortMenu.svelte`.
     pub fn label(&self) -> String {
         match self.kind {

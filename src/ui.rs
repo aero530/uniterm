@@ -55,13 +55,8 @@ pub fn controls(
             ConnectionKind::ALL,
             ConnectionKind::label,
         );
-        // Switching to SSH switches the view too: a remote shell emits escape sequences
-        // constantly, and the ASCII view would render them as `^[` noise.
-        if session.settings.kind != previous_kind
-            && session.settings.kind == ConnectionKind::Ssh
-            && session.display_mode != DisplayMode::Ansi
-        {
-            session.display_mode = DisplayMode::Ansi;
+        if session.settings.kind != previous_kind {
+            session.apply_kind_defaults();
         }
         ui.separator();
         // The parameters of one kind are meaningless for the other, so only one set is
@@ -315,11 +310,14 @@ fn connect_buttons(ui: &mut Ui, session: &mut Session, rt: &Handle) {
         }
     }
 
+    // Available while connecting too, so an attempt that is going nowhere can be abandoned.
+    let stop_label = if session.is_busy() && !session.is_connected() {
+        "Cancel"
+    } else {
+        "Disconnect"
+    };
     if ui
-        .add_enabled(
-            session.is_connected(),
-            egui::Button::new("Disconnect"),
-        )
+        .add_enabled(session.is_busy(), egui::Button::new(stop_label))
         .clicked()
     {
         session.disconnect();
@@ -378,8 +376,7 @@ fn serial_fields(ui: &mut Ui, session: &mut Session, ports: &[PortInfo], salt: u
                     .clicked()
                 {
                     serial.name = port.name.clone();
-                    serial.usb_serial = Some(port.serial_number.clone())
-                        .filter(|s| !s.is_empty());
+                    serial.usb_serial = port.usb_serial();
                 }
             }
         });
@@ -491,13 +488,14 @@ fn host_key_prompt(ui: &mut Ui, session: &mut Session, rt: &Handle) {
     let Some(rejection) = session.pending_host_key.clone() else {
         return;
     };
-    let (host, port, algorithm, fingerprint) = match &rejection {
+    let (host, port, algorithm, fingerprint, other_types) = match &rejection {
         crate::knownhosts::Rejection::Unknown {
             host,
             port,
             algorithm,
             fingerprint,
-        } => (host, port, algorithm, fingerprint),
+            other_types,
+        } => (host, port, algorithm, fingerprint, other_types),
         // Not promptable; nothing to draw.
         crate::knownhosts::Rejection::Changed { .. } => return,
     };
@@ -509,7 +507,15 @@ fn host_key_prompt(ui: &mut Ui, session: &mut Session, rt: &Handle) {
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(ui.visuals().warn_fg_color, "!");
-                ui.strong(format!("{host}:{port} is not in your known_hosts."));
+                if other_types.is_empty() {
+                    ui.strong(format!("{host}:{port} is not in your known_hosts."));
+                } else {
+                    ui.strong(format!(
+                        "{host}:{port} is already known by a different key type ({}), but \
+                         offered a new one. This can mean the connection is being intercepted.",
+                        other_types.join(", ")
+                    ));
+                }
             });
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {

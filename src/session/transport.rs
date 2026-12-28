@@ -6,15 +6,20 @@
 //! The session loop is written against this, so adding the reconnect button (plan task 3)
 //! means driving one state machine rather than two.
 
-use russh::ChannelMsg;
+use std::time::{Duration, Instant};
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_serial::SerialStream;
+use tokio_serial::{ClearBuffer, SerialPort, SerialStream};
 
 use super::ssh::SshTransport;
 use crate::discovery;
 
 /// Size of each serial read.
 const READ_BUFFER: usize = 8192;
+/// When closing, give up on unsent serial data after this long without any of it moving.
+const DRAIN_STALL: Duration = Duration::from_secs(1);
+/// Longest that closing may be held up by unsent serial data, even if it is still moving.
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
 /// What came back from the link.
 pub enum Incoming {
@@ -22,6 +27,8 @@ pub enum Incoming {
     Data(Vec<u8>),
     /// The link ended. `None` is a clean end, `Some` carries the reason.
     Closed(Option<String>),
+    /// The remote program finished on its own, e.g. the user typed `exit`. Not a drop.
+    Exited(String),
 }
 
 /// A live connection.
@@ -35,21 +42,7 @@ impl Transport {
     pub async fn recv(&mut self) -> Incoming {
         match self {
             Self::Serial(serial) => serial.recv().await,
-            Self::Ssh(ssh) => {
-                // Both stdout and stderr of the remote shell are terminal output.
-                match ssh.read_half().wait().await {
-                    Some(ChannelMsg::Data { data }) => Incoming::Data(data.to_vec()),
-                    Some(ChannelMsg::ExtendedData { data, .. }) => Incoming::Data(data.to_vec()),
-                    Some(ChannelMsg::Eof | ChannelMsg::Close) | None => Incoming::Closed(Some(
-                        "The remote host closed the connection.".to_owned(),
-                    )),
-                    Some(ChannelMsg::ExitStatus { exit_status }) => Incoming::Closed(Some(
-                        format!("The remote shell exited with status {exit_status}."),
-                    )),
-                    // Window adjustments and the like: nothing to show.
-                    Some(_) => Incoming::Data(Vec::new()),
-                }
-            }
+            Self::Ssh(ssh) => ssh.recv().await,
         }
     }
 
@@ -81,9 +74,11 @@ impl Transport {
         }
     }
 
-    pub async fn close(self) {
+    /// Close the link. `abandon` discards data that is still waiting to go out, for when a
+    /// send has already been given up on.
+    pub async fn close(self, abandon: bool) {
         match self {
-            Self::Serial(_) => {}
+            Self::Serial(serial) => serial.close(abandon).await,
             Self::Ssh(ssh) => ssh.close().await,
         }
     }
@@ -120,6 +115,38 @@ impl SerialTransport {
             .write_all(data)
             .await
             .map_err(|e| format!("Write failed: {e}"))
+    }
+
+    /// Let queued data out, then discard whatever will not go.
+    ///
+    /// On Windows the handle stays open until its last write completes, even after being
+    /// dropped. With flow control on and the device holding us off that never happens, and the
+    /// port could not be opened again until the application exited.
+    async fn close(mut self, abandon: bool) {
+        if abandon || !self.drain().await {
+            let _ = self.stream.clear(ClearBuffer::Output);
+        }
+    }
+
+    /// Wait for the output queue to empty. Returns false if it stopped moving.
+    async fn drain(&mut self) -> bool {
+        let started = Instant::now();
+        let mut moved_at = started;
+        let mut remaining = u32::MAX;
+        loop {
+            match self.stream.bytes_to_write() {
+                Ok(0) | Err(_) => return true,
+                Ok(left) if left < remaining => {
+                    remaining = left;
+                    moved_at = Instant::now();
+                }
+                Ok(_) => {}
+            }
+            if moved_at.elapsed() >= DRAIN_STALL || started.elapsed() >= DRAIN_LIMIT {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn check_alive(&mut self) -> Option<String> {

@@ -20,6 +20,8 @@ pub mod ssh;
 mod ssh_tests;
 pub mod transport;
 
+use std::convert::Infallible;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,6 +44,8 @@ use transport::{Incoming, Transport};
 
 /// How often to run the transport's liveness check.
 const LIVENESS_INTERVAL: Duration = Duration::from_millis(500);
+/// How long a write already under way may take to finish after the user disconnects.
+const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// UI to session-task messages.
 enum Command {
@@ -55,6 +59,8 @@ enum Event {
     Connected,
     /// The session ended. `reason` is `None` for a clean, user-requested close.
     Closed { reason: Option<String> },
+    /// The remote shell finished on its own, e.g. the user typed `exit`. Shown, but not a drop.
+    Exited(String),
     /// The host key was refused. Carries what to show the user.
     HostKey(Rejection),
     /// The serial device reappeared under a different port name.
@@ -165,6 +171,9 @@ pub struct Session {
     pub focus_terminal: bool,
 
     commands: Option<mpsc::UnboundedSender<Command>>,
+    /// Dropped to stop the task even while it is connecting or stuck in a write, when it is not
+    /// listening for commands. Nothing is ever sent on it.
+    stop: Option<mpsc::UnboundedSender<Infallible>>,
     events: Option<mpsc::UnboundedReceiver<Event>>,
 }
 
@@ -176,6 +185,7 @@ impl Session {
             ConnectionKind::Ssh => DisplayMode::Ansi,
             ConnectionKind::Serial => DisplayMode::default(),
         };
+        let enter_crlf = sends_crlf_by_default(settings.kind);
         Self {
             settings,
             display_mode,
@@ -199,12 +209,24 @@ impl Session {
             send_mode: SendMode::default(),
             append_cr: false,
             append_lf: false,
-            enter_crlf: true,
+            enter_crlf,
             font_size: 13.0,
             controls_height: 150.0,
             focus_terminal: false,
             commands: None,
+            stop: None,
             events: None,
+        }
+    }
+
+    /// Adjust the settings whose sensible value depends on the connection kind, after the user
+    /// switches it.
+    pub fn apply_kind_defaults(&mut self) {
+        self.enter_crlf = sends_crlf_by_default(self.settings.kind);
+        // A remote shell emits escape sequences constantly, and the ASCII view would render
+        // them as `^[` noise.
+        if self.settings.kind == ConnectionKind::Ssh {
+            self.display_mode = DisplayMode::Ansi;
         }
     }
 
@@ -310,6 +332,8 @@ impl Session {
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (evt_tx, evt_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = mpsc::unbounded_channel();
+        let reconnect_number = self.has_connected.then_some(self.reconnect_count + 1);
 
         let settings = self.settings.clone();
         let credentials = self.credentials.clone();
@@ -336,13 +360,16 @@ impl Session {
                 buffer,
                 ctx,
                 cmd_rx,
+                stop_rx,
                 evt_tx,
                 log_path,
+                reconnect_number,
             )
             .await;
         });
 
         self.commands = Some(cmd_tx);
+        self.stop = Some(stop_tx);
         self.events = Some(evt_rx);
         self.state = if self.has_connected {
             ConnectionState::Reconnecting
@@ -352,40 +379,6 @@ impl Session {
         self.last_error = None;
         self.pending_host_key = None;
         self.sent_size = None;
-    }
-
-    /// Bytes marking the seam between one connection and the next.
-    ///
-    /// The remote end's screen state died with the connection, so the new session must not
-    /// inherit the old cursor position, colours, scroll region or alternate-screen flag. This
-    /// resets all of those *without* clearing the screen, so the scrollback above stays exactly
-    /// as it was — which is the whole point of the feature.
-    ///
-    /// It is injected into the ring rather than special-cased in the renderer, so it shows up in
-    /// every display mode and survives a mode-switch replay. It never reaches the log file,
-    /// because the logger only sees what the transport returned.
-    fn reconnect_divider(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        // Leave the alternate screen, drop any scroll region, soft-reset modes, clear
-        // attributes, then start on a fresh line.
-        out.extend_from_slice(b"\x1b[?1049l\x1b[r\x1b[!p\x1b[0m\r\n");
-        out.extend_from_slice(
-            format!(
-                "\u{2500}\u{2500} reconnected #{} at {} \u{2500}\u{2500}\r\n",
-                self.reconnect_count,
-                utc_hms()
-            )
-            .as_bytes(),
-        );
-        out
-    }
-
-    /// Write the divider into the ring.
-    fn mark_reconnected(&mut self) {
-        let divider = self.reconnect_divider();
-        if let Ok(mut buffer) = self.buffer.lock() {
-            buffer.append_local(&divider);
-        }
     }
 
     /// Schedule an automatic retry, if enabled.
@@ -401,12 +394,17 @@ impl Session {
         self.retry_at = Some(Instant::now() + Duration::from_secs(seconds));
     }
 
-    /// Ask the session task to stop.
+    /// Ask the session task to stop, or abandon a connection attempt.
     ///
-    /// Dropping the command sender closes the channel, which the task's `select!` notices
-    /// even while parked on a read, so there is no need to abort the task.
+    /// Dropping the senders closes their channels, which the task notices wherever it is
+    /// waiting, so it can shut the transport down itself rather than being aborted. Its
+    /// remaining events are no longer interesting: one saying it had just connected would
+    /// otherwise bring a cancelled session back to life.
     pub fn disconnect(&mut self) {
         self.commands = None;
+        self.stop = None;
+        self.events = None;
+        self.retry_at = None;
         self.state = ConnectionState::Disconnected;
     }
 
@@ -416,6 +414,35 @@ impl Session {
     /// the recents list. Only successes are worth remembering — a list of connections that never
     /// worked would just offer to repeat the user's typos.
     pub fn poll(&mut self, rt: &Handle, ctx: &egui::Context) -> bool {
+        let connected = self.drain_events();
+
+        if self.commands.is_none() && self.state == ConnectionState::Disconnected {
+            self.events = None;
+        }
+        // The user may have turned automatic retries off during the countdown.
+        if !self.auto_reconnect {
+            self.retry_at = None;
+        }
+
+        // Drive the retry timer. egui only repaints on demand, so a wake-up has to be asked
+        // for or a scheduled retry would wait for unrelated input.
+        if let Some(at) = self.retry_at {
+            let remaining = at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.retry_at = None;
+                if self.can_connect() {
+                    self.connect_inner(rt, ctx, None);
+                }
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+        }
+
+        connected
+    }
+
+    /// Apply everything the session task has reported. Returns whether it connected.
+    fn drain_events(&mut self) -> bool {
         let mut connected = false;
         let mut dropped = false;
 
@@ -435,6 +462,11 @@ impl Session {
                             self.last_error = reason;
                             dropped = true;
                         }
+                    }
+                    Event::Exited(message) => {
+                        self.state = ConnectionState::Disconnected;
+                        self.commands = None;
+                        self.last_error = Some(message);
                     }
                     Event::HostKey(rejection) => {
                         self.state = ConnectionState::Disconnected;
@@ -456,10 +488,9 @@ impl Session {
         }
 
         if connected {
-            // Mark the seam only for a genuine reconnection, not the first connection.
+            // The task has already marked the seam in the buffer.
             if self.has_connected {
                 self.reconnect_count += 1;
-                self.mark_reconnected();
             }
             self.has_connected = true;
             self.retry_attempt = 0;
@@ -468,24 +499,6 @@ impl Session {
         if dropped {
             self.schedule_retry();
         }
-        if self.commands.is_none() && self.state == ConnectionState::Disconnected {
-            self.events = None;
-        }
-
-        // Drive the retry timer. egui only repaints on demand, so a wake-up has to be asked
-        // for or a scheduled retry would wait for unrelated input.
-        if let Some(at) = self.retry_at {
-            let remaining = at.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                self.retry_at = None;
-                if self.can_connect() {
-                    self.connect_inner(rt, ctx, None);
-                }
-            } else {
-                ctx.request_repaint_after(remaining);
-            }
-        }
-
         connected
     }
 
@@ -547,10 +560,15 @@ impl Session {
 
     /// Terminal state that changes how keys are encoded.
     pub fn input_modes(&self) -> InputModes {
-        self.emulator
+        let modes = self
+            .emulator
             .as_ref()
             .map(|e| InputModes::from_term_mode(e.mode()))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        InputModes {
+            backspace_del: self.settings.kind == ConnectionKind::Ssh,
+            ..modes
+        }
     }
 
     /// Bring the emulator into line with the selected display mode, feed it any bytes that
@@ -605,10 +623,9 @@ impl Session {
         let Ok(buffer) = self.buffer.lock() else {
             return;
         };
-        emulator.reset();
-        let (bytes, at) = buffer.slice_from(0);
         // Anything already trimmed from the ring is unrecoverable; start from what is left.
-        emulator.skip_to(at);
+        let (bytes, at) = buffer.slice_from(0);
+        emulator.restart_at(at);
         emulator.feed(bytes);
         // Replies produced while replaying are stale — the far end already answered these
         // queries the first time round, so sending them again would confuse it.
@@ -636,86 +653,152 @@ impl Session {
     }
 }
 
-/// Find the port to open, following the device if it moved.
+/// Whether Return should send CR+LF rather than CR alone.
 ///
-/// Returns the port name to use, or `None` to keep the recorded one. Enumeration is blocking, so
-/// it runs off the async worker.
-async fn resolve_serial_port(settings: &crate::settings::SerialSettings) -> Option<String> {
-    let usb_serial = settings.usb_serial.clone()?;
-    if usb_serial.is_empty() {
-        return None;
-    }
-    let name = settings.name.clone();
-    tokio::task::spawn_blocking(move || {
-        let ports = crate::discovery::list_ports();
-        // The recorded name is still there: prefer it and change nothing.
-        if ports.iter().any(|p| p.name == name) {
-            return None;
-        }
-        ports
-            .into_iter()
-            .find(|p| p.serial_number == usb_serial)
-            .map(|p| p.name)
-    })
-    .await
-    .ok()
-    .flatten()
+/// A remote shell takes the LF as a second Return, which submits an empty line or answers the
+/// next prompt; line-oriented serial devices often want both.
+fn sends_crlf_by_default(kind: ConnectionKind) -> bool {
+    kind == ConnectionKind::Serial
 }
 
-/// The session task: open the transport, then pump it until told to stop.
-#[allow(clippy::too_many_arguments)]
-async fn run(
-    settings: ConnectionSettings,
+/// Bytes marking the seam between one connection and the next.
+///
+/// The remote end's screen state died with the connection, so the new session must not inherit
+/// the old scroll region, colours, alternate screen or input modes. This resets each of those
+/// *without* clearing the screen, so the scrollback above stays exactly as it was. They are
+/// listed one by one because the emulator does not implement the soft reset (`ESC [ ! p`).
+///
+/// It is written into the ring rather than special-cased in the renderer, so it shows up in
+/// every display mode and survives a mode-switch replay. It never reaches the log file, because
+/// the logger only sees what the transport returned.
+fn reconnect_divider(number: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    // End a synchronized update, which would hold everything after it back, and leave the
+    // alternate screen.
+    out.extend_from_slice(b"\x1b[?2026l\x1b[?1049l");
+    // Drop the scroll region and origin mode. Doing so homes the cursor, so it is saved around
+    // them or the divider would overwrite the top of the screen.
+    out.extend_from_slice(b"\x1b7\x1b[r\x1b[?6l\x1b8");
+    // Application cursor keys, mouse and focus reporting, bracketed paste and insert mode off;
+    // line wrap and the cursor on.
+    out.extend_from_slice(b"\x1b[?1;1000;1002;1003;1004;1005;1006;2004l\x1b[4l\x1b[?7;25h");
+    // Default cursor shape, keypad, character set and attributes, then a fresh line.
+    out.extend_from_slice(b"\x1b[0 q\x1b>\x1b(B\x0f\x1b[0m\r\n");
+    out.extend_from_slice(
+        format!(
+            "\u{2500}\u{2500} reconnected #{number} at {} \u{2500}\u{2500}\r\n",
+            utc_hms()
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// Decide which port to open for a device recorded by its USB serial number.
+///
+/// Returns the port it moved to, `None` to use the recorded name, or an error when the name now
+/// belongs to different hardware.
+fn choose_port(
+    name: &str,
+    usb_serial: &str,
+    ports: &[crate::discovery::PortInfo],
+) -> Result<Option<String>, String> {
+    let by_name = ports.iter().find(|p| p.name == name);
+    // A port that reports no serial number cannot be checked, so its name is trusted.
+    if by_name.is_some_and(|p| p.serial_number.is_empty() || p.serial_number == usb_serial) {
+        return Ok(None);
+    }
+    if let Some(moved) = ports.iter().find(|p| p.serial_number == usb_serial) {
+        return Ok(Some(moved.name.clone()));
+    }
+    match by_name {
+        Some(other) => Err(format!(
+            "{name} is now a different device (serial {}, expected {usb_serial}). To use it \
+             anyway, refresh the ports and select it again.",
+            other.serial_number
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Find the port to open, following the device if it moved.
+///
+/// Enumeration is blocking, so it runs off the async worker.
+async fn resolve_serial_port(
+    settings: &crate::settings::SerialSettings,
+) -> Result<Option<String>, String> {
+    let Some(usb_serial) = settings.usb_serial.clone().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let name = settings.name.clone();
+    tokio::task::spawn_blocking(move || {
+        choose_port(&name, &usb_serial, &crate::discovery::list_ports())
+    })
+    .await
+    .unwrap_or(Ok(None))
+}
+
+/// Closes when the user disconnects or closes the tab.
+type StopSignal = mpsc::UnboundedReceiver<Infallible>;
+
+/// Run `work`, giving up `grace` after a stop is requested. `None` means it was abandoned.
+async fn unless_stopped<T>(
+    work: impl Future<Output = T>,
+    stop: &mut StopSignal,
+    grace: Duration,
+) -> Option<T> {
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        done = &mut work => return Some(done),
+        _ = stop.recv() => {}
+    }
+    tokio::time::timeout(grace, work).await.ok()
+}
+
+/// A failure to report as the session closing.
+fn closed(reason: String) -> Box<Event> {
+    Box::new(Event::Closed {
+        reason: Some(reason),
+    })
+}
+
+/// Open the transport the settings describe. An error is the event to report.
+async fn open(
+    settings: &ConnectionSettings,
     credentials: ssh::Credentials,
     approved_fingerprint: Option<String>,
     size: (u16, u16),
-    buffer: Arc<Mutex<TermBuffer>>,
-    ctx: egui::Context,
-    mut commands: mpsc::UnboundedReceiver<Command>,
-    events: mpsc::UnboundedSender<Event>,
-    log_path: Option<PathBuf>,
-) {
-    let label = settings.label();
-
-    // ---- open ----
-    let transport = match settings.kind {
+    events: &mpsc::UnboundedSender<Event>,
+) -> Result<Transport, Box<Event>> {
+    match settings.kind {
         ConnectionKind::Serial => {
             // A USB adapter that was unplugged and replugged can come back on a different port
             // number — Windows in particular does not guarantee COM numbering — so the device
             // is re-found by its USB serial number before giving up on the recorded name.
             let mut serial = settings.serial.clone();
-            if let Some(found) = resolve_serial_port(&serial).await {
-                if found != serial.name {
-                    let _ = events.send(Event::Warning(format!(
-                        "{} is gone; reconnected on {} (same device serial {}).",
-                        serial.name,
-                        found,
-                        serial.usb_serial.as_deref().unwrap_or("?")
-                    )));
-                    let _ = events.send(Event::PortChanged(found.clone()));
-                    serial.name = found;
-                }
+            let found = resolve_serial_port(&serial).await.map_err(closed)?;
+            if let Some(found) = found {
+                let _ = events.send(Event::Warning(format!(
+                    "{} is gone; reconnected on {} (same device serial {}).",
+                    serial.name,
+                    found,
+                    serial.usb_serial.as_deref().unwrap_or("?")
+                )));
+                let _ = events.send(Event::PortChanged(found.clone()));
+                serial.name = found;
             }
-            transport::open_serial(&serial).map_err(|e| (e, None))
+            transport::open_serial(&serial).map_err(closed)
         }
         ConnectionKind::Ssh => {
-            let known_hosts = match settings
+            let known_hosts = settings
                 .ssh
                 .known_hosts
                 .clone()
                 .or_else(knownhosts::default_path)
-            {
-                Some(path) => path,
-                None => {
-                    let _ = events.send(Event::Closed {
-                        reason: Some(
-                            "Could not locate a home directory for known_hosts.".to_owned(),
-                        ),
-                    });
-                    ctx.request_repaint();
-                    return;
-                }
-            };
+                .ok_or_else(|| {
+                    closed("Could not locate a home directory for known_hosts.".to_owned())
+                })?;
             ssh::connect(
                 settings.ssh.clone(),
                 credentials,
@@ -727,30 +810,59 @@ async fn run(
             .await
             .map(Transport::Ssh)
             .map_err(|e| match e {
-                ssh::Error::HostKey(rejection) => (rejection.message(), Some(rejection)),
-                other => (other.message(), None),
+                ssh::Error::HostKey(rejection) => Box::new(Event::HostKey(rejection)),
+                other => closed(other.message()),
             })
         }
-    };
+    }
+}
 
-    let mut transport = match transport {
-        Ok(transport) => transport,
-        Err((message, rejection)) => {
-            match rejection {
-                Some(rejection) => {
-                    let _ = events.send(Event::HostKey(rejection));
-                }
-                None => {
-                    let _ = events.send(Event::Closed {
-                        reason: Some(message),
-                    });
-                }
-            }
+/// The session task: open the transport, then pump it until told to stop.
+///
+/// `reconnect_number` is set when this follows an earlier connection, and numbers the divider.
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    settings: ConnectionSettings,
+    credentials: ssh::Credentials,
+    approved_fingerprint: Option<String>,
+    size: (u16, u16),
+    buffer: Arc<Mutex<TermBuffer>>,
+    ctx: egui::Context,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    mut stop: StopSignal,
+    events: mpsc::UnboundedSender<Event>,
+    log_path: Option<PathBuf>,
+    reconnect_number: Option<u32>,
+) {
+    let label = settings.label();
+
+    // ---- open ----
+    let opening = open(
+        &settings,
+        credentials,
+        approved_fingerprint,
+        size,
+        &events,
+    );
+    let mut transport = match unless_stopped(opening, &mut stop, Duration::ZERO).await {
+        Some(Ok(transport)) => transport,
+        failed => {
+            let _ = events.send(match failed {
+                Some(Err(event)) => *event,
+                // Cancelled.
+                _ => Event::Closed { reason: None },
+            });
             ctx.request_repaint();
             return;
         }
     };
 
+    // Marked here rather than by the UI, so it is certain to precede the new session's output.
+    if let Some(number) = reconnect_number {
+        if let Ok(mut buffer) = buffer.lock() {
+            buffer.append_local(&reconnect_divider(number));
+        }
+    }
     let _ = events.send(Event::Connected);
     ctx.request_repaint();
     debug!("session open: {label}");
@@ -764,7 +876,8 @@ async fn run(
     liveness.tick().await; // the first tick completes immediately
 
     // ---- pump ----
-    let reason = loop {
+    let mut abandoned = false;
+    let end = loop {
         tokio::select! {
             incoming = transport.recv() => match incoming {
                 Incoming::Data(data) => {
@@ -779,21 +892,36 @@ async fn run(
                     }
                     ctx.request_repaint();
                 }
-                Incoming::Closed(reason) => break reason,
+                Incoming::Closed(reason) => break Event::Closed { reason },
+                Incoming::Exited(message) => break Event::Exited(message),
             },
 
             command = commands.recv() => match command {
                 // Sender dropped: the user asked to disconnect.
-                None => break None,
+                None => break Event::Closed { reason: None },
                 Some(Command::Send(bytes)) => {
-                    if let Err(e) = transport.send(&bytes).await {
-                        break Some(e);
+                    // A device holding us off with flow control can block this forever.
+                    match unless_stopped(transport.send(&bytes), &mut stop, STOP_GRACE).await {
+                        Some(Ok(())) => {}
+                        Some(Err(e)) => break Event::Closed { reason: Some(e) },
+                        None => {
+                            abandoned = true;
+                            break Event::Closed { reason: None };
+                        }
                     }
                 }
                 Some(Command::Resize { columns, rows }) => {
-                    if let Err(e) = transport.resize(columns, rows).await {
+                    let resize = transport.resize(columns, rows);
+                    match unless_stopped(resize, &mut stop, STOP_GRACE).await {
+                        Some(Ok(())) => {}
                         // A failed resize is not worth dropping the connection over.
-                        let _ = events.send(Event::Warning(e));
+                        Some(Err(e)) => {
+                            let _ = events.send(Event::Warning(e));
+                        }
+                        None => {
+                            abandoned = true;
+                            break Event::Closed { reason: None };
+                        }
                     }
                 }
                 Some(Command::SetLogging { enabled, path }) => {
@@ -809,16 +937,16 @@ async fn run(
 
             _ = liveness.tick() => {
                 if let Some(reason) = transport.check_alive().await {
-                    break Some(reason);
+                    break Event::Closed { reason: Some(reason) };
                 }
             }
         }
     };
 
     logger.flush().await;
-    transport.close().await;
-    debug!("session closed: {label}: {reason:?}");
-    let _ = events.send(Event::Closed { reason });
+    transport.close(abandoned).await;
+    debug!("session closed: {label}");
+    let _ = events.send(end);
     ctx.request_repaint();
 }
 
@@ -934,6 +1062,7 @@ mod tests {
             port: 22,
             algorithm: "ssh-ed25519".into(),
             fingerprint: "SHA256:abc".into(),
+            other_types: Vec::new(),
         });
         session.reject_host_key();
         assert!(session.pending_host_key.is_none(), "rejecting clears it");
@@ -1029,52 +1158,21 @@ mod tests {
     fn feed(session: &mut Session, events: Vec<Event>) {
         let (tx, rx) = mpsc::unbounded_channel();
         for event in events {
+            // As the session task does, ahead of reporting a reconnection.
+            if matches!(event, Event::Connected) && session.has_connected {
+                session
+                    .buffer
+                    .lock()
+                    .unwrap()
+                    .append_local(&reconnect_divider(session.reconnect_count + 1));
+            }
             tx.send(event).expect("channel open");
         }
         session.events = Some(rx);
         // A dummy sender so the session believes a task is attached.
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         session.commands = Some(cmd_tx);
-        drain(session);
-    }
-
-    /// Process queued events without needing a runtime or egui context for the retry timer.
-    fn drain(session: &mut Session) {
-        let mut connected = false;
-        let mut dropped = false;
-        if let Some(events) = session.events.as_mut() {
-            while let Ok(event) = events.try_recv() {
-                match event {
-                    Event::Connected => {
-                        session.state = ConnectionState::Connected;
-                        connected = true;
-                    }
-                    Event::Closed { reason } => {
-                        session.state = ConnectionState::Disconnected;
-                        session.commands = None;
-                        if reason.is_some() {
-                            session.last_error = reason;
-                            dropped = true;
-                        }
-                    }
-                    Event::PortChanged(name) => session.settings.serial.name = name,
-                    Event::Warning(m) => session.last_error = Some(m),
-                    Event::HostKey(_) => {}
-                }
-            }
-        }
-        if connected {
-            if session.has_connected {
-                session.reconnect_count += 1;
-                session.mark_reconnected();
-            }
-            session.has_connected = true;
-            session.retry_attempt = 0;
-            session.retry_at = None;
-        }
-        if dropped {
-            session.schedule_retry();
-        }
+        session.drain_events();
     }
 
     fn buffer_text(session: &Session) -> String {
@@ -1338,6 +1436,7 @@ mod tests {
             port: 22,
             algorithm: "ssh-ed25519".into(),
             fingerprint: "SHA256:abc".into(),
+            other_types: Vec::new(),
         });
         assert!(!session.can_connect());
         session.reject_host_key();
@@ -1375,5 +1474,167 @@ mod tests {
         session.sync_emulator();
         session.set_max_bytes(500_000);
         assert!(session.emulator().unwrap().all_text().contains("keep me"));
+    }
+
+    #[test]
+    fn output_after_changing_scrollback_still_reaches_the_screen() {
+        // Regression: the replay counted its bytes twice, freezing the screen.
+        let mut session = ssh_session();
+        session
+            .buffer
+            .lock()
+            .unwrap()
+            .append(&b"old line\r\n".repeat(50));
+        session.sync_emulator();
+        for max_bytes in [500_000, 400_000, 300_000] {
+            session.set_max_bytes(max_bytes);
+        }
+        session.buffer.lock().unwrap().append(b"fresh output\r\n");
+        session.sync_emulator();
+        let text = session.emulator().unwrap().all_text();
+        assert_eq!(text.matches("fresh output").count(), 1);
+        assert_eq!(text.matches("old line").count(), 50);
+    }
+
+    #[test]
+    fn return_sends_cr_alone_over_ssh() {
+        assert!(!ssh_session().enter_crlf);
+        let mut session = serial_session();
+        assert!(session.enter_crlf);
+
+        session.settings.kind = ConnectionKind::Ssh;
+        session.apply_kind_defaults();
+        assert!(!session.enter_crlf);
+        assert_eq!(session.display_mode, DisplayMode::Ansi);
+        session.settings.kind = ConnectionKind::Serial;
+        session.apply_kind_defaults();
+        assert!(session.enter_crlf);
+    }
+
+    #[test]
+    fn backspace_sends_del_only_over_ssh() {
+        assert!(ssh_session().input_modes().backspace_del);
+        assert!(!serial_session().input_modes().backspace_del);
+    }
+
+    #[test]
+    fn the_divider_resets_input_modes_left_behind() {
+        use alacritty_terminal::term::TermMode;
+        let mut session = ssh_session();
+        session.sync_emulator();
+        let fresh = session.emulator().unwrap().mode();
+        let mut buffer = session.buffer.lock().unwrap();
+        // Everything a full-screen program might leave on, ending mid synchronized update.
+        buffer.append(b"\x1b[?1h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[?2004h\x1b[?6h\x1b[4h");
+        buffer.append(b"\x1b[?25l\x1b[?7l\x1b=\x1b[?2026h");
+        drop(buffer);
+        session.sync_emulator();
+        assert!(session
+            .emulator()
+            .unwrap()
+            .mode()
+            .contains(TermMode::BRACKETED_PASTE));
+
+        session
+            .buffer
+            .lock()
+            .unwrap()
+            .append_local(&reconnect_divider(1));
+        session.sync_emulator();
+        assert_eq!(session.emulator().unwrap().mode(), fresh);
+    }
+
+    #[test]
+    fn the_divider_does_not_overwrite_the_screen() {
+        // Regression: resetting the scroll region homes the cursor.
+        let mut session = ssh_session();
+        session
+            .buffer
+            .lock()
+            .unwrap()
+            .append(b"one\r\ntwo\r\nthree");
+        session
+            .buffer
+            .lock()
+            .unwrap()
+            .append_local(&reconnect_divider(1));
+        session.sync_emulator();
+        let text = session.emulator().unwrap().all_text();
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle}: {text}"));
+        assert!(at("one") < at("two") && at("two") < at("three"));
+        assert!(at("three") < at("reconnected"));
+    }
+
+    #[test]
+    fn a_shell_that_exits_is_not_retried() {
+        let mut session = ssh_session();
+        session.auto_reconnect = true;
+        feed(&mut session, vec![Event::Connected]);
+        feed(&mut session, vec![Event::Exited("exited".into())]);
+        assert_eq!(session.state, ConnectionState::Disconnected);
+        assert!(session.retry_countdown().is_none());
+        assert_eq!(session.last_error.as_deref(), Some("exited"));
+    }
+
+    #[tokio::test]
+    async fn turning_auto_off_cancels_a_scheduled_retry() {
+        let mut session = ssh_session();
+        session.credentials.password = "x".into();
+        session.has_connected = true;
+        session.auto_reconnect = true;
+        session.schedule_retry();
+        // Already due, so only the setting can stop it.
+        session.retry_at = Some(Instant::now());
+        session.auto_reconnect = false;
+        session.poll(&Handle::current(), &egui::Context::default());
+        assert_eq!(session.state, ConnectionState::Disconnected);
+        assert!(session.retry_countdown().is_none());
+    }
+
+    #[test]
+    fn a_late_event_cannot_revive_a_cancelled_connection() {
+        let mut session = ssh_session();
+        let (tx, rx) = mpsc::unbounded_channel();
+        session.events = Some(rx);
+        session.state = ConnectionState::Connecting;
+        tx.send(Event::Connected).ok().unwrap();
+        session.disconnect();
+        assert!(!session.drain_events());
+        assert_eq!(session.state, ConnectionState::Disconnected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_abandons_blocked_work_but_lets_quick_work_finish() {
+        let (tx, mut stop) = mpsc::unbounded_channel::<Infallible>();
+        drop(tx);
+        let blocked = std::future::pending::<()>();
+        assert_eq!(unless_stopped(blocked, &mut stop, STOP_GRACE).await, None);
+        // Safe to use again, and a write that is merely slow still completes.
+        let slow = async {
+            tokio::time::sleep(STOP_GRACE / 2).await;
+            7
+        };
+        assert_eq!(unless_stopped(slow, &mut stop, STOP_GRACE).await, Some(7));
+    }
+
+    #[test]
+    fn the_port_is_chosen_by_device_not_just_name() {
+        let port = |name: &str, serial: &str| crate::discovery::PortInfo {
+            name: name.into(),
+            serial_number: serial.into(),
+            ..Default::default()
+        };
+        let choose = |ports: &[_]| choose_port("COM3", "SN1", ports);
+
+        assert_eq!(choose(&[port("COM3", "SN1")]), Ok(None));
+        assert_eq!(choose(&[port("COM3", "")]), Ok(None), "cannot be checked");
+        assert_eq!(choose(&[]), Ok(None), "let opening it report the problem");
+        assert_eq!(choose(&[port("COM5", "SN1")]), Ok(Some("COM5".into())));
+        // Another adapter took the old name while ours moved.
+        assert_eq!(
+            choose(&[port("COM3", "SN2"), port("COM5", "SN1")]),
+            Ok(Some("COM5".into()))
+        );
+        assert!(choose(&[port("COM3", "SN2")]).unwrap_err().contains("SN2"));
     }
 }

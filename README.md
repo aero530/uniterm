@@ -14,7 +14,8 @@ A native serial terminal built with [egui](https://github.com/emilk/egui) and
   when you resize the pane.
 * **Host keys are verified** against `~/.ssh/known_hosts`, interoperating with OpenSSH. An
   unrecognised host shows its fingerprint and is only trusted if you say so; a host key that
-  has *changed* is refused outright, because that is what interception looks like.
+  has *changed* is refused outright, because that is what interception looks like. A known host
+  that offers a different *type* of key gets a prompt with a stronger warning.
 * **Reconnect without losing the terminal.** When a connection drops, one button
   re-establishes it; everything already on screen stays, and a divider marks where the new
   session begins. Optional automatic retry backs off between attempts. A replugged USB serial
@@ -48,7 +49,8 @@ A native serial terminal built with [egui](https://github.com/emilk/egui) and
   paste. A terminal takes the keyboard when you click it, or as soon as it connects, and
   shows a red border while it has it — so you can see where your typing is going. Tab, the
   arrows and Escape go to the remote end rather than moving between controls.
-* Select with the mouse and copy (Ctrl+Shift+C); Alt-drag for a rectangular selection
+* Select with the mouse and copy (Ctrl+Shift+C); Alt-drag for a rectangular selection. Ctrl+V
+  and Ctrl+Shift+V both paste, so Ctrl+V does not send `0x16`
 * Scroll back through history with the wheel, Shift+PageUp/PageDown, or the indicator on the
   right edge
 * The terminal resizes with the pane, and answers terminal queries (device attributes,

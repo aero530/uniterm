@@ -147,6 +147,15 @@ impl server::Handler for TestServer {
             session.close(channel)?;
             return Ok(());
         }
+        // "EXIT" ends the shell normally, with output still to come after the status and EOF is
+        // sent, which servers are allowed to do.
+        if data.windows(4).any(|w| w == b"EXIT") {
+            session.exit_status_request(channel, 0)?;
+            session.data(channel, bytes::Bytes::from_static(b"last words"))?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
         // Echo it back uppercased, so the client can prove the round trip.
         let echo = bytes::Bytes::from(data.to_ascii_uppercase());
         session.data(channel, echo)?;
@@ -704,6 +713,92 @@ async fn auto_reconnect_recovers_without_being_asked() {
     let _ = std::fs::remove_file(&store);
 }
 
+#[tokio::test]
+async fn exiting_the_shell_keeps_its_last_output_and_is_not_retried() {
+    let (port, _observed) = start_server().await;
+    let store = temp_known_hosts("exit");
+    let ctx = eframe::egui::Context::default();
+    let handle = tokio::runtime::Handle::current();
+    let mut session = ssh_session(port, &store);
+    session.auto_reconnect = true;
+
+    session.connect(&handle, &ctx);
+    poll_until(&mut session, &ctx, "the connection", |s| s.is_connected()).await;
+    session.send(b"EXIT\n".to_vec());
+    poll_until(&mut session, &ctx, "the exit", |s| !s.is_connected()).await;
+
+    assert!(buffer_text(&session).contains("last words"));
+    assert!(session.last_error.as_deref().unwrap().contains("status 0"));
+    assert!(session.retry_countdown().is_none(), "exiting is not a drop");
+    let _ = std::fs::remove_file(&store);
+}
+
+/// A listener that accepts connections and never says anything.
+async fn start_silent_server() -> (u16, tokio::sync::mpsc::UnboundedReceiver<bool>) {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Reports true when a client connects and false when it goes away.
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = tx.send(true);
+        let mut sink = [0; 256];
+        while matches!(socket.read(&mut sink).await, Ok(n) if n > 0) {}
+        let _ = tx.send(false);
+    });
+    (port, rx)
+}
+
+// Paused time jumps straight to the next timer whenever nothing else is ready, so the full
+// timeout is exercised without waiting for it.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_never_answers_times_out() {
+    let (port, _connected) = start_silent_server().await;
+    let store = temp_known_hosts("silent");
+    match ssh::connect(password_settings(port), creds(), None, store, 80, 24).await {
+        Err(ssh::Error::Other(message)) => assert!(message.contains("handshake"), "{message}"),
+        other => panic!("expected a timeout, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_connection_attempt_can_be_cancelled() {
+    let (port, mut connected) = start_silent_server().await;
+    let store = temp_known_hosts("cancel");
+    let ctx = eframe::egui::Context::default();
+    let mut session = ssh_session(port, &store);
+
+    session.connect(&tokio::runtime::Handle::current(), &ctx);
+    assert_eq!(connected.recv().await, Some(true));
+    assert_eq!(session.state, ConnectionState::Connecting);
+    session.disconnect();
+    assert!(session.can_connect());
+
+    let gone = tokio::time::timeout(std::time::Duration::from_secs(5), connected.recv()).await;
+    assert_eq!(gone, Ok(Some(false)), "the socket must be closed, not leaked");
+    let _ = std::fs::remove_file(&store);
+}
+
+#[tokio::test]
+async fn a_known_host_offering_another_key_type_is_flagged() {
+    const RSA: &str = "AAAAB3NzaC1yc2EAAAADAQABAAABAQDjYrrF6O38JPZyYF4bfC1AbfmkI0s0y7qDtMtqQQD3mfjpD5R7P/VZDjEb6GjbfNs0DKfcaGUfaiOVblgTE4wGZwzqE0Rk0n51lwhGj2rWCg+eEUvjzsWVwoTlNhHAsXCB16PiApwHktl++ZriTytIdJLoRJ/8AQthXfirHiYrykAoxgqryQdwez6RVpR1O9dPr0VQjogrTljfWOcWOOfAhvJyx0Ph5cBwecaQoRRglPxBkID74zMhdyfHGDRnBZWfI4Q6EGw/Da4ZeGz87tf4GK2GP/K6A337mpTo6R1+ZLOrwZSBY491hAzc8hwqhxXjioMQyxeBRe7H/8V1nlrn";
+    let (port, _observed) = start_server().await;
+    let store = temp_known_hosts("othertype");
+    let recorded = russh::keys::parse_public_key_base64(RSA).unwrap();
+    knownhosts::learn("127.0.0.1", port, &recorded, &store).unwrap();
+
+    let result = ssh::connect(password_settings(port), creds(), None, store.clone(), 80, 24).await;
+    match result {
+        Err(ssh::Error::HostKey(rejection @ Rejection::Unknown { .. })) => {
+            let message = rejection.message();
+            assert!(message.contains("WARNING") && message.contains("ssh-rsa"), "{message}");
+        }
+        other => panic!("expected a flagged unknown key, got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&store);
+}
+
 /// Wait until the server has observed something, or fail the test.
 async fn wait_for(observed: &Arc<Mutex<Observed>>, ready: impl Fn(&Observed) -> bool) {
     for _ in 0..500 {
@@ -726,6 +821,7 @@ async fn read_until(transport: &mut super::transport::Transport, want: usize) ->
         match tokio::time::timeout(remaining, transport.recv()).await {
             Ok(Incoming::Data(data)) => out.extend_from_slice(&data),
             Ok(Incoming::Closed(reason)) => panic!("closed early: {reason:?}"),
+            Ok(Incoming::Exited(message)) => panic!("exited early: {message}"),
             Err(_) => panic!("timed out waiting for {want} bytes; got {out:?}"),
         }
     }
@@ -765,6 +861,12 @@ async fn typing_into_a_focused_terminal_reaches_the_server() {
     // then transmit if it holds focus.
     let frame = |session: &mut crate::session::Session, events: Vec<egui::Event>| -> bool {
         let input = egui::RawInput {
+            // Ctrl+C reaches the app as a copy event, with the modifier only in the frame state.
+            modifiers: if events.contains(&egui::Event::Copy) {
+                egui::Modifiers::CTRL
+            } else {
+                egui::Modifiers::NONE
+            },
             events,
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -781,9 +883,9 @@ async fn typing_into_a_focused_terminal_reaches_the_server() {
             focused = crate::term::render::grid_view(ui, view_id, emulator, font_size, 400.0)
                 .focused;
             if focused {
-                let events = ui.input(|i| i.events.clone());
+                let (events, held) = ui.input(|i| (i.events.clone(), i.modifiers));
                 let modes = session.input_modes();
-                let bytes = input::encode_events(&events, session.enter_crlf, modes);
+                let bytes = input::encode_events(&events, held, session.enter_crlf, modes);
                 if !bytes.is_empty() && session.is_connected() {
                     session.send(bytes);
                 }
@@ -812,7 +914,7 @@ async fn typing_into_a_focused_terminal_reaches_the_server() {
 
     // Ordinary printable text.
     frame(&mut session, vec![egui::Event::Text("hi".into())]);
-    // Return, and a control combination, which take the key-event path rather than Text.
+    // Return, and Ctrl+C in the form egui-winit really delivers it.
     frame(
         &mut session,
         vec![egui::Event::Key {
@@ -823,16 +925,7 @@ async fn typing_into_a_focused_terminal_reaches_the_server() {
             modifiers: egui::Modifiers::default(),
         }],
     );
-    frame(
-        &mut session,
-        vec![egui::Event::Key {
-            key: egui::Key::C,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::CTRL,
-        }],
-    );
+    frame(&mut session, vec![egui::Event::Copy]);
 
     wait_for(&observed, |o| o.received.windows(2).any(|w| w == b"hi")).await;
     wait_for(&observed, |o| o.received.contains(&0x03)).await;

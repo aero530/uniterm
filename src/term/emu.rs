@@ -100,6 +100,8 @@ pub struct Emulator {
     size: TermSize,
     /// Absolute offset in the byte ring up to which bytes have been fed.
     fed_to: u64,
+    /// Fraction of a row scrolled but not yet applied.
+    scroll_remainder: f32,
 }
 
 impl Emulator {
@@ -116,6 +118,7 @@ impl Emulator {
             replies,
             size,
             fed_to: 0,
+            scroll_remainder: 0.0,
         }
     }
 
@@ -198,6 +201,19 @@ impl Emulator {
         self.term.scroll_display(Scroll::Delta(delta));
     }
 
+    /// Scroll by a fractional number of rows, carrying the remainder forward.
+    ///
+    /// egui spreads one wheel notch over several frames, so rounding each frame on its own
+    /// discards most of a slow scroll.
+    pub fn scroll_rows(&mut self, rows: f32) {
+        self.scroll_remainder += rows;
+        let whole = self.scroll_remainder.trunc();
+        self.scroll_remainder -= whole;
+        if whole != 0.0 {
+            self.scroll_lines(whole as i32);
+        }
+    }
+
     pub fn scroll_to(&mut self, offset_from_bottom: usize) {
         let current = self.display_offset() as i32;
         let target = offset_from_bottom as i32;
@@ -220,6 +236,16 @@ impl Emulator {
         let fed_to = self.fed_to;
         *self = Self::new(self.size);
         self.fed_to = fed_to;
+    }
+
+    /// Wipe the screen and move the feed position to `absolute`, ready for a replay.
+    ///
+    /// Unlike [`Self::skip_to`] this can go backwards. A replay that left the position where it
+    /// was would count the replayed bytes twice, and new output would then be ignored until the
+    /// stream caught up.
+    pub fn restart_at(&mut self, absolute: u64) {
+        *self = Self::new(self.size);
+        self.fed_to = absolute;
     }
 
     // ---- selection ----
@@ -372,6 +398,22 @@ mod tests {
         emu.scroll_to_bottom();
         assert_eq!(emu.display_offset(), 0);
         assert_eq!(screen(&emu)[0], "l6");
+    }
+
+    #[test]
+    fn small_scroll_deltas_accumulate() {
+        let mut emu = emulator(10, 2);
+        for i in 1..=9 {
+            emu.feed(format!("l{i}\r\n").as_bytes());
+        }
+        for _ in 0..8 {
+            emu.scroll_rows(0.25);
+        }
+        assert_eq!(emu.display_offset(), 2);
+        for _ in 0..4 {
+            emu.scroll_rows(-0.25);
+        }
+        assert_eq!(emu.display_offset(), 1);
     }
 
     #[test]
