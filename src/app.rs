@@ -151,6 +151,7 @@ impl UniTermApp {
     fn snapshot(&self) -> persist::PersistedState {
         persist::PersistedState {
             version: persist::SCHEMA_VERSION,
+            defaults_revision: persist::DEFAULTS_REVISION,
             next_id: self.next_id,
             dock: self.dock.clone(),
             tabs: self
@@ -185,6 +186,9 @@ impl UniTermApp {
         let mut settings = ConnectionSettings::default();
         if let Some(first) = self.ports.first() {
             settings.serial.name = first.name.clone();
+            // As when picking it by hand: this is what lets the device be followed if it moves,
+            // and noticed if something else takes its port.
+            settings.serial.usb_serial = first.usb_serial();
         }
 
         self.sessions.insert(id, Session::new(settings));
@@ -201,6 +205,9 @@ impl UniTermApp {
     /// attached, a port that now holds different hardware, or an SSH tab whose password was never
     /// saved opens ready-to-go with the reason shown rather than failing.
     fn open_recent(&mut self, settings: ConnectionSettings, ctx: &egui::Context) {
+        // The device may have been plugged in since the list was last read.
+        self.refresh_ports();
+
         let id = TabId(self.next_id);
         self.next_id += 1;
 
@@ -390,6 +397,17 @@ impl UniTermApp {
                     },
                 );
             });
+            if let Some(notice) = &self.restore_notice {
+                let mut dismissed = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(ui.visuals().warn_fg_color, "!");
+                    ui.label(notice);
+                    dismissed = ui.small_button("Dismiss").clicked();
+                });
+                if dismissed {
+                    self.restore_notice = None;
+                }
+            }
             ui.add_space(2.0);
         });
     }
@@ -591,29 +609,19 @@ impl TabViewer for Viewer<'_> {
         if response.focused {
             let events = ui.input(|i| i.events.clone());
 
-            // Ctrl+Shift+C / Ctrl+Shift+V are UI shortcuts, not data. `encode_events`
-            // deliberately drops them so they are never transmitted.
-            let (copy, paste) = ui.input(|i| {
-                (
-                    i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::C),
-                    i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::V),
-                )
-            });
-            if copy {
-                if let Some(text) = session
-                    .emulator()
-                    .and_then(|e| e.selection_text())
-                {
+            let held = ui.input(|i| i.modifiers);
+
+            // Ctrl+Shift+C is a UI shortcut, not data. Pasting needs nothing here: egui delivers
+            // the clipboard as `Event::Paste`, which `encode_events` transmits.
+            if input::copy_requested(&events, held) {
+                if let Some(text) = session.emulator().and_then(|e| e.selection_text()) {
                     ui.ctx().copy_text(text);
                 }
-            }
-            if paste {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             }
 
             if session.is_connected() {
                 let modes = session.input_modes();
-                let bytes = input::encode_events(&events, session.enter_crlf, modes);
+                let bytes = input::encode_events(&events, held, session.enter_crlf, modes);
                 if !bytes.is_empty() {
                     // Typing jumps back to the newest output, as every terminal does —
                     // otherwise you type blind into a scrolled-back view.
@@ -668,6 +676,66 @@ mod tests {
         });
     }
 
+
+    fn port(name: &str, serial: &str) -> PortInfo {
+        PortInfo {
+            name: name.into(),
+            serial_number: serial.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_new_tab_remembers_which_device_its_port_was() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = UniTermApp::new(rt.handle().clone(), None, &ctx);
+
+        app.ports = vec![port("COM3", "SN123")];
+        let id = app.new_session();
+        let serial = &app.sessions[&id].settings.serial;
+        assert_eq!(serial.name, "COM3");
+        assert_eq!(serial.usb_serial.as_deref(), Some("SN123"));
+
+        app.ports = vec![port("COM4", "")];
+        let id = app.new_session();
+        assert_eq!(app.sessions[&id].settings.serial.usb_serial, None);
+    }
+
+    #[test]
+    fn a_restore_notice_is_shown_in_the_toolbar() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = UniTermApp::new(rt.handle().clone(), None, &ctx);
+        app.restore_notice = Some("layout could not be read".into());
+
+        let mut frame = || {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(900.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| app.toolbar(ui)).shapes
+        };
+        // A panel takes its height from the previous frame, so let it settle first.
+        frame();
+        let shapes = frame();
+        let notice = shapes
+            .iter()
+            .find(|s| {
+                matches!(
+                    &s.shape,
+                    egui::Shape::Text(t) if t.galley.text().contains("layout could not be read")
+                )
+            })
+            .expect("the notice is drawn");
+        assert!(
+            notice.clip_rect.contains_rect(notice.shape.visual_bounding_rect()),
+            "and is not cut off"
+        );
+    }
 
     /// Drive one frame of the real dock, with the real tab viewer, headlessly.
     ///

@@ -16,6 +16,7 @@
 //! Approval is bound to the exact fingerprint the user was shown, so saying yes cannot
 //! blanket-trust a different key that arrives on the retry.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,9 +24,11 @@ use std::time::Duration;
 use russh::client::{self, Handle, Msg};
 use russh::keys::ssh_key::PublicKey;
 use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
-use russh::{Channel, ChannelReadHalf, ChannelWriteHalf, Disconnect};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect, Preferred};
+use tokio::time::{timeout, timeout_at, Instant};
 use tracing::debug;
 
+use super::transport::Incoming;
 use crate::knownhosts::{self, Rejection, Trust};
 use crate::settings::{SshAuth, SshSettings};
 
@@ -37,6 +40,15 @@ use crate::settings::{SshAuth, SshSettings};
 /// Plan task 3's reconnect button has nothing to react to unless this is on.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const KEEPALIVE_MAX: usize = 3;
+
+/// How long the TCP connection and key exchange may take. Keepalives only start afterwards, so
+/// without this a server that accepts and then says nothing is waited on forever.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long authentication and starting the shell may take. Longer, because a server may be
+/// waiting for the user to approve a push notification.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long to wait for the channel to close once the remote shell has finished.
+const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 /// Secrets for one connection attempt.
 ///
@@ -138,6 +150,11 @@ impl client::Handler for Verifier {
                             port: self.port,
                             algorithm,
                             fingerprint,
+                            other_types: knownhosts::recorded_type_names(
+                                &self.host,
+                                self.port,
+                                &self.known_hosts,
+                            ),
                         });
                     }
                     Ok(false)
@@ -156,6 +173,10 @@ pub struct SshTransport {
     write: ChannelWriteHalf<Msg>,
     /// Kept alive: dropping the handle tears down the connection.
     handle: Handle<Verifier>,
+    /// Exit status of the remote shell, once it has reported one.
+    exit_status: Option<u32>,
+    /// Set once the shell is finishing: when to stop waiting for the channel to close.
+    closing_by: Option<Instant>,
 }
 
 impl std::fmt::Debug for SshTransport {
@@ -165,8 +186,46 @@ impl std::fmt::Debug for SshTransport {
 }
 
 impl SshTransport {
-    pub fn read_half(&mut self) -> &mut ChannelReadHalf {
-        &mut self.read
+    /// Wait for output, or for the shell to end.
+    ///
+    /// The exit status is remembered rather than acted on at once: servers may send it, or EOF,
+    /// ahead of the last output, and stopping there would lose that output. All progress is kept
+    /// in `self`, so dropping this future part-way loses nothing.
+    pub async fn recv(&mut self) -> Incoming {
+        loop {
+            let message = match self.closing_by {
+                Some(deadline) => timeout_at(deadline, self.read.wait()).await.unwrap_or(None),
+                None => self.read.wait().await,
+            };
+            match message {
+                // Both stdout and stderr of the remote shell are terminal output.
+                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                    if self.closing_by.is_some() {
+                        self.closing_by = Some(Instant::now() + CLOSE_GRACE);
+                    }
+                    return Incoming::Data(data.to_vec());
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    self.exit_status = Some(exit_status);
+                    self.closing_by = Some(Instant::now() + CLOSE_GRACE);
+                }
+                Some(ChannelMsg::Eof) => {
+                    self.closing_by = Some(Instant::now() + CLOSE_GRACE);
+                }
+                Some(ChannelMsg::Close) | None => {
+                    return match self.exit_status {
+                        Some(status) => Incoming::Exited(format!(
+                            "The remote shell exited with status {status}."
+                        )),
+                        None => Incoming::Closed(Some(
+                            "The remote host closed the connection.".to_owned(),
+                        )),
+                    };
+                }
+                // Window adjustments and the like: nothing to show.
+                Some(_) => {}
+            }
+        }
     }
 
     pub async fn send(&mut self, data: &[u8]) -> Result<(), String> {
@@ -186,11 +245,15 @@ impl SshTransport {
 
     /// Best-effort clean shutdown.
     pub async fn close(self) {
-        let _ = self.write.eof().await;
-        let _ = self
-            .handle
-            .disconnect(Disconnect::ByApplication, "closed by user", "")
-            .await;
+        // Bounded, because a stalled connection may never accept these.
+        let _ = timeout(CLOSE_GRACE, async {
+            let _ = self.write.eof().await;
+            let _ = self
+                .handle
+                .disconnect(Disconnect::ByApplication, "closed by user", "")
+                .await;
+        })
+        .await;
     }
 }
 
@@ -206,6 +269,15 @@ pub async fn connect(
     let config = Arc::new(client::Config {
         keepalive_interval: Some(KEEPALIVE_INTERVAL),
         keepalive_max: KEEPALIVE_MAX,
+        preferred: Preferred {
+            key: Cow::Owned(knownhosts::prefer_recorded(
+                &settings.host,
+                settings.port,
+                &known_hosts,
+                &Preferred::DEFAULT.key,
+            )),
+            ..Preferred::DEFAULT
+        },
         ..Default::default()
     });
 
@@ -218,15 +290,18 @@ pub async fn connect(
         verdict: Arc::clone(&verdict),
     };
 
-    let mut handle = match client::connect(
-        config,
-        (settings.host.as_str(), settings.port),
-        verifier,
-    )
-    .await
-    {
-        Ok(handle) => handle,
-        Err(e) => {
+    let handshake = client::connect(config, (settings.host.as_str(), settings.port), verifier);
+    let mut handle = match timeout(HANDSHAKE_TIMEOUT, handshake).await {
+        Ok(Ok(handle)) => handle,
+        Err(_) => {
+            return Err(Error::Other(format!(
+                "{}:{} did not complete an SSH handshake within {} seconds.",
+                settings.host,
+                settings.port,
+                HANDSHAKE_TIMEOUT.as_secs()
+            )));
+        }
+        Ok(Err(e)) => {
             // A refused host key surfaces here as a generic handshake failure, so the
             // recorded verdict is what actually explains it.
             if let Some(rejection) = verdict.lock().ok().and_then(|v| v.rejection.clone()) {
@@ -248,20 +323,31 @@ pub async fn connect(
         }
     }
 
-    authenticate(&mut handle, &settings, &credentials).await?;
-
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| Error::Other(format!("Could not open a session channel: {e}")))?;
-
-    start_shell(&channel, &settings, columns, rows).await?;
+    let channel = timeout(LOGIN_TIMEOUT, async {
+        authenticate(&mut handle, &settings, &credentials).await?;
+        let channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| Error::Other(format!("Could not open a session channel: {e}")))?;
+        start_shell(&channel, &settings, columns, rows).await?;
+        Ok(channel)
+    })
+    .await
+    .map_err(|_| {
+        Error::Other(format!(
+            "{} did not finish logging in within {} seconds.",
+            settings.host,
+            LOGIN_TIMEOUT.as_secs()
+        ))
+    })??;
 
     let (read, write) = channel.split();
     Ok(SshTransport {
         read,
         write,
         handle,
+        exit_status: None,
+        closing_by: None,
     })
 }
 
@@ -382,6 +468,7 @@ mod tests {
             port: 22,
             algorithm: "ssh-ed25519".into(),
             fingerprint: "SHA256:abc".into(),
+            other_types: Vec::new(),
         });
         let message = error.message();
         assert!(message.contains("srv:22"));

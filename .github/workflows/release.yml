@@ -72,11 +72,16 @@ jobs:
       # `gh` is preinstalled on GitHub runners, so no third-party action is needed to publish.
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+        shell: bash
         run: |
-          $msi = (Get-Item target/installer/*.msi).FullName
-          gh release upload "${{ github.ref_name }}" $msi --clobber
+          # Pushing a tag does not create a release. Both jobs do this, so losing the race to
+          # create it is fine as long as it exists afterwards.
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes \
+            || gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" target/installer/*.msi --clobber
         env:
+          TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
 
   snap:
@@ -119,6 +124,13 @@ jobs:
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
-        run: gh release upload "${{ github.ref_name }}" "${{ steps.build.outputs.snap }}" --clobber
+        run: |
+          # Pushing a tag does not create a release. Both jobs do this, so losing the race to
+          # create it is fine as long as it exists afterwards.
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes \
+            || gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" "${{ steps.build.outputs.snap }}" --clobber
         env:
+          TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}

@@ -40,6 +40,12 @@ use crate::settings::{ConnectionKind, ConnectionSettings, DisplayMode, SendMode,
 /// Bumped when the schema changes incompatibly.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Bumped when a default changes and saved tabs need correcting to match.
+///
+/// Separate from [`SCHEMA_VERSION`] because the format itself is unchanged: older builds can
+/// still read the file. Revision 1 stopped SSH tabs sending CR+LF for Return.
+pub const DEFAULTS_REVISION: u32 = 1;
+
 /// Storage key holding the state.
 const KEY: &str = "uniterm-state";
 /// Storage key where an unreadable payload is set aside instead of being destroyed.
@@ -49,6 +55,9 @@ const BACKUP_KEY: &str = "uniterm-state-unreadable";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistedState {
     pub version: u32,
+    /// See [`DEFAULTS_REVISION`]. Absent, so zero, in files from before it existed.
+    #[serde(default)]
+    pub defaults_revision: u32,
     /// Next tab id, so restored ids are never reused.
     #[serde(default)]
     pub next_id: u64,
@@ -144,7 +153,10 @@ pub fn load(storage: &dyn eframe::Storage) -> Loaded {
                 payload,
             }
         }
-        Ok(state) => Loaded::Restored(Box::new(state)),
+        Ok(mut state) => {
+            correct_old_defaults(&mut state);
+            Loaded::Restored(Box::new(state))
+        }
         Err(e) => {
             warn!("could not read saved state: {e}");
             Loaded::Unreadable {
@@ -153,6 +165,19 @@ pub fn load(storage: &dyn eframe::Storage) -> Loaded {
             }
         }
     }
+}
+
+/// Bring tabs saved under older defaults up to date.
+fn correct_old_defaults(state: &mut PersistedState) {
+    if state.defaults_revision < 1 {
+        // CR+LF used to be the default for SSH too, where it submits every line twice.
+        for tab in &mut state.tabs {
+            if tab.settings.kind == ConnectionKind::Ssh {
+                tab.enter_crlf = false;
+            }
+        }
+    }
+    state.defaults_revision = DEFAULTS_REVISION;
 }
 
 /// Write the state, and set aside any payload that could not be read earlier.
@@ -263,6 +288,7 @@ mod tests {
     fn sample_state() -> PersistedState {
         PersistedState {
             version: SCHEMA_VERSION,
+            defaults_revision: DEFAULTS_REVISION,
             next_id: 7,
             dock: DockState::new(vec![TabId(3), TabId(5)]),
             recents: Vec::new(),
@@ -410,6 +436,25 @@ mod tests {
             matches!(load(&storage), Loaded::Restored(_)),
             "a payload containing infinities must round-trip"
         );
+    }
+
+    #[test]
+    fn ssh_tabs_from_older_builds_stop_sending_crlf() {
+        let restore = |revision: u32| {
+            let mut storage = MemoryStorage::default();
+            let mut state = sample_state();
+            state.defaults_revision = revision;
+            state.tabs[0].enter_crlf = true;
+            save(&mut storage, &state, None);
+            match load(&storage) {
+                Loaded::Restored(state) => (state.tabs[0].enter_crlf, state.tabs[1].enter_crlf),
+                _ => panic!("expected a restore"),
+            }
+        };
+        // Tab 0 is serial and keeps its setting; tab 1 is SSH.
+        assert_eq!(restore(0), (true, false));
+        // Once corrected, turning it back on deliberately sticks.
+        assert_eq!(restore(DEFAULTS_REVISION), (true, true));
     }
 
     #[test]

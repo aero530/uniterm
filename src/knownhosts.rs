@@ -17,12 +17,16 @@
 //!   through; the user has to resolve it in `known_hosts` by hand.
 //!
 //! A host legitimately may serve several key types, so a new *type* for a known host reports
-//! `Unknown` rather than `Changed`. That matches OpenSSH.
+//! `Unknown` rather than `Changed`. An interceptor could offer a different type for exactly that
+//! reason, so, like OpenSSH, recorded types are negotiated first ([`prefer_recorded`]) and the
+//! prompt warns when the host is already known by another type.
 
 use std::path::{Path, PathBuf};
 
-use russh::keys::known_hosts::{check_known_hosts_path, learn_known_hosts_path};
-use russh::keys::ssh_key::PublicKey;
+use russh::keys::known_hosts::{
+    check_known_hosts_path, known_host_keys_path, learn_known_hosts_path,
+};
+use russh::keys::ssh_key::{Algorithm, PublicKey};
 use russh::keys::HashAlg;
 use tracing::warn;
 
@@ -91,7 +95,9 @@ pub fn check(host: &str, port: u16, key: &PublicKey, path: &Path) -> Trust {
     match check_known_hosts_path(host, port, key, path) {
         Ok(true) => Trust::Known,
         Ok(false) => Trust::Unknown,
-        Err(russh::keys::Error::KeyChanged { line }) => Trust::Changed { line },
+        Err(russh::keys::Error::KeyChanged { line }) => Trust::Changed {
+            line: physical_line(path, line),
+        },
         Err(e) => {
             // An unreadable or malformed store must not be treated as "trusted". Falling
             // back to Unknown means the user is asked rather than silently accepted.
@@ -99,6 +105,62 @@ pub fn check(host: &str, port: u16, key: &PublicKey, path: &Path) -> Trust {
             Trust::Unknown
         }
     }
+}
+
+/// Turn russh's line number into the one an editor shows.
+///
+/// russh does not count comment lines. The number is used to tell someone which line to delete,
+/// so being off by a comment would have them remove another host's key.
+fn physical_line(path: &Path, reported: usize) -> usize {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return reported;
+    };
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| !line.starts_with('#'))
+        .nth(reported.saturating_sub(1))
+        .map_or(reported, |(index, _)| index + 1)
+}
+
+/// Key types recorded for a host.
+fn recorded_types(host: &str, port: u16, path: &Path) -> Vec<Algorithm> {
+    let mut types: Vec<Algorithm> = Vec::new();
+    for (_, key) in known_host_keys_path(host, port, path).unwrap_or_default() {
+        if !types.contains(&key.algorithm()) {
+            types.push(key.algorithm());
+        }
+    }
+    types
+}
+
+/// Names of the key types recorded for a host, for warning about an unexpected one.
+pub fn recorded_type_names(host: &str, port: u16, path: &Path) -> Vec<String> {
+    recorded_types(host, port, path)
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Reorder host key algorithms so the types already recorded for this host come first.
+///
+/// Otherwise a host recorded by its RSA key would negotiate Ed25519 and look unknown.
+pub fn prefer_recorded(
+    host: &str,
+    port: u16,
+    path: &Path,
+    algorithms: &[Algorithm],
+) -> Vec<Algorithm> {
+    let recorded = recorded_types(host, port, path);
+    // One RSA key serves several signature algorithms, so all of them count as the same type.
+    let is_rsa = |a: &Algorithm| matches!(a, Algorithm::Rsa { .. });
+    let is_recorded = |a: &Algorithm| {
+        recorded
+            .iter()
+            .any(|r| r == a || (is_rsa(r) && is_rsa(a)))
+    };
+    let (mut first, rest): (Vec<_>, Vec<_>) = algorithms.iter().cloned().partition(is_recorded);
+    first.extend(rest);
+    first
 }
 
 /// Record a key, creating the store if needed.
@@ -121,6 +183,9 @@ pub enum Rejection {
         port: u16,
         algorithm: String,
         fingerprint: String,
+        /// Other key types already recorded for this host. Not empty means the host is known
+        /// but offered a key it has not used before, which deserves a stronger warning.
+        other_types: Vec<String>,
     },
     /// The recorded key changed. Refuse and explain.
     Changed {
@@ -141,10 +206,22 @@ impl Rejection {
                 port,
                 algorithm,
                 fingerprint,
-            } => format!(
-                "Unknown host {host}:{port}. Key type {algorithm}, fingerprint {fingerprint}. \
-                 Verify this out of band before trusting it."
-            ),
+                other_types,
+            } => {
+                let known = if other_types.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " WARNING: this host is already known by a different key type ({}), so \
+                         the connection may be being intercepted.",
+                        other_types.join(", ")
+                    )
+                };
+                format!(
+                    "Unknown host key for {host}:{port}. Key type {algorithm}, fingerprint \
+                     {fingerprint}.{known} Verify this out of band before trusting it."
+                )
+            }
             Self::Changed {
                 host,
                 port,
@@ -258,6 +335,46 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_key_reports_the_line_an_editor_shows() {
+        let path = store("comments");
+        std::fs::write(
+            &path,
+            format!(
+                "# one\n# two\nother ssh-ed25519 {ED25519_A}\n\n# three\nsrv ssh-ed25519 {ED25519_A}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            check("srv", 22, &key(ED25519_B), &path),
+            Trust::Changed { line: 6 }
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn recorded_key_types_are_negotiated_first() {
+        use russh::keys::ssh_key::HashAlg as Hash;
+        let sha512 = Algorithm::Rsa {
+            hash: Some(Hash::Sha512),
+        };
+        let sha256 = Algorithm::Rsa {
+            hash: Some(Hash::Sha256),
+        };
+        let offered = [Algorithm::Ed25519, sha512.clone(), sha256.clone()];
+
+        let path = store("prefer");
+        assert_eq!(prefer_recorded("srv", 22, &path, &offered), offered);
+
+        learn("srv", 22, &key(RSA), &path).unwrap();
+        assert_eq!(
+            prefer_recorded("srv", 22, &path, &offered),
+            [sha512, sha256, Algorithm::Ed25519]
+        );
+        assert_eq!(prefer_recorded("elsewhere", 22, &path, &offered), offered);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn port_is_part_of_the_identity() {
         let path = store("port");
         let k = key(ED25519_A);
@@ -320,6 +437,7 @@ mod tests {
             port: 22,
             algorithm: "ssh-ed25519".into(),
             fingerprint: "SHA256:x".into(),
+            other_types: Vec::new(),
         };
         let changed = Rejection::Changed {
             host: "h".into(),
