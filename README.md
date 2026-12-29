@@ -89,7 +89,7 @@ Settings > Apps like any other application.
 To install without the wizard:
 
 ```powershell
-msiexec /i UniTerm-3.0.0-x64.msi /qn
+msiexec /i UniTerm-3.0.1-x64.msi /qn
 ```
 
 > **Upgrading from 1.x?** The Tauri-era 1.x installer was per-machine and is a different product
@@ -101,7 +101,7 @@ msiexec /i UniTerm-3.0.0-x64.msi /qn
 Download the `.snap` from [releases](https://github.com/aero530/uniterm/releases):
 
 ```bash
-sudo snap install --dangerous ./uniterm_3.0.0-dev_amd64.snap
+sudo snap install --dangerous ./uniterm_3.0.1_amd64.snap
 sudo snap connect uniterm:serial-port
 sudo snap connect uniterm:hardware-observe
 ```

@@ -1,6 +1,6 @@
 [package]
 name = "uniterm"
-version = "3.0.0-dev"
+version = "3.0.1"
 description = "Serial port terminal"
 authors = ["Phil Spindler"]
 license = "Apache-2.0"
